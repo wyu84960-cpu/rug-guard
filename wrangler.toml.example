@@ -1,0 +1,14 @@
+# Copy to wrangler.toml and fill in your own values.
+# wrangler.toml is gitignored; never commit credentials or account IDs.
+name = "rug-guard"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+# Optional D1 database for daily stats and the risky-today cache.
+# Create your own with: npx wrangler d1 create rug-guard-stats
+# The worker runs without it; stats then fall back to in-memory counters.
+[[d1_databases]]
+binding = "DB"
+database_name = "rug-guard-stats"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
