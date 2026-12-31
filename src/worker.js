@@ -1,7 +1,7 @@
-// Rug Guard v2.4.0 — free rug-pull / honeypot checker for Solana memecoins + EVM.
+// Rug Guard v2.2.1 — free rug-pull / honeypot checker for Solana memecoins + EVM.
 // Free simple check for humans & AI agents (MCP + REST, no API key).
 // Full report: 0.02 USDC via x402 (Base preferred, Solana second).
-const VERSION = '2.4.0';
+const VERSION = '2.5.1';
 const HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Rug Guard — Free Rug Pull & Honeypot Checker for Solana Memecoins + EVM</title>
 <meta name="description" content="Free token rug-pull and honeypot checker. Paste a Solana memecoin (pump.fun) or EVM contract: instant 0-100 risk score, LP lock, mint/freeze authority, holder concentration, liquidity. No signup, no API key. MCP + REST API for AI agents.">
@@ -655,7 +655,11 @@ const MCP_TOOLS=[
  {name:'get_risky_today',title:"Today's Tokens With Detected Risk Signals (Free)",description:'FREE: daily cached list of trending tokens where Rug Guard detected risk signals (risk score, grade, top 2 risk signals per token, same scale as the free check). Scanned once per day. Full detail per token via paid full_token_report ($0.02 via x402) or GET /api/check/full. Risk signals are indicators, not proof of fraud. No API key.',
   inputSchema:{type:'object',properties:{}},
   outputSchema:{type:'object',additionalProperties:true,properties:{day:{type:'string'},scannedAt:{type:['string','null']},cached:{type:'boolean'},tokens:{type:'array',items:{type:'object',additionalProperties:true}},note:{type:'string'},version:{type:'string'}}},
-  annotations:{title:"Today's Risk Signals (Free)",readOnlyHint:true,openWorldHint:true}}];
+  annotations:{title:"Today's Risk Signals (Free)",readOnlyHint:true,openWorldHint:true}},
+ {name:'full_token_report_batch',title:'Batch Full Token Risk Reports (Paid, 0.015 USDC per address via x402)',description:'PAID batch full reports: up to 10 token addresses on one chain per call. Price = 0.015 USDC per valid address (15000 atomic units each), e.g. 5 addresses = 0.075 USDC, paid via x402 (Base preferred or Solana). Each item returns the full report: all red flags, top-10/LP holders, creator, mint/freeze authority, honeypot simulation, market detail, plus its own status (ok, upstream_failed, timeout). Invalid addresses or unsupported chains are rejected for free before any payment is requested. If some items fail, the result includes retry_token: call again with retry_token and exactly the failed addresses within 10 minutes, free, one use. Unpaid call returns PaymentRequired in structuredContent; retry identical tools/call with signed payment at params._meta["x402/payment"]. For a single token use full_token_report (0.02 USDC). Free screening: check_token_risk_batch. No API key.',
+  inputSchema:{type:'object',properties:{chain:{type:'string',description:'Chain: solana, ethereum, bsc, base, arbitrum, polygon, optimism, avalanche, zksync, linea, scroll, mantle, blast (or chain id)',default:'solana'},addresses:{type:'array',items:{type:'string'},maxItems:10,description:'1-10 token contract / mint addresses on the same chain'},retry_token:{type:'string',description:'Optional: retry_token from a previous paid batch response; send it with exactly the failed addresses to re-run them free (one use, 10 minutes).'}},required:['addresses']},
+  outputSchema:{type:'object',additionalProperties:true,properties:{chain:{type:'string'},count:{type:'number'},okCount:{type:'number'},failedCount:{type:'number'},results:{type:'array',items:{type:'object',additionalProperties:true}},retry_token:{type:'string'},payment:{type:'object',additionalProperties:true}}},
+  annotations:{title:'Batch Full Token Risk Reports (Paid)',readOnlyHint:true,idempotentHint:false,openWorldHint:true}}];
 const STATS={startedAt:new Date().toISOString(),checks:0,mcpCalls:0,apiChecks:0,pageViews:0,paidReports:0,paidMcpReports:0,paymentRequired:0,lastCheckAt:null};
 // ---- daily stats in D1 (binding DB). Writes are fire-and-forget: never block or break the main request. ----
 function dayKey(d){ return (d||new Date()).toISOString().slice(0,10); }
@@ -690,13 +694,16 @@ async function riskyToday(env){
       const r=await env.DB.prepare('SELECT day,payload,scanned_at FROM risky_cache ORDER BY day DESC LIMIT 2').all();
       for(const row of (r.results||[])){
         const payload=JSON.parse(row.payload);
-        if(row.day===today) return wrap(row.day,row.scanned_at,true,false,payload.tokens||[]);
-        if(!yesterday) yesterday={day:row.day,scannedAt:row.scanned_at,tokens:payload.tokens||[]};
+        if(row.day===today && (payload.tokens||[]).length) return wrap(row.day,row.scanned_at,true,false,payload.tokens||[]);
+        if(!yesterday && row.day!==today && (payload.tokens||[]).length) yesterday={day:row.day,scannedAt:row.scanned_at,tokens:payload.tokens||[]};
       }
     }catch{}
   }
   try{
-    const trending=await trendingTokens(12,true);
+    const tr=await trendingTokens(12,true,env);
+    const trending=tr.tokens||[];
+    if(!trending.length && yesterday) return wrap(yesterday.day,yesterday.scannedAt,true,true,yesterday.tokens);
+    if(!trending.length) return wrap(today,null,false,false,[]);
     const tokens=(trending||[]).filter(t=>typeof t.riskScore==='number'&&t.riskScore>=40)
       .sort((a,b)=>b.riskScore-a.riskScore).slice(0,10)
       .map(t=>({chain:t.chain,address:t.address,symbol:t.symbol||null,riskScore:t.riskScore,grade:t.grade,action:t.action,riskSignals:(t.topRedFlags||[]).slice(0,2),
@@ -809,24 +816,120 @@ async function fillTrendSymbols(tokens){
     }
   }));
 }
-async function trendingTokens(limit=8,withScores=true){
+// ---- trending: last-good snapshot (stale-while-error), persisted in D1 + Cache API ----
+const TREND_FRESH_MS=180000;
+const TREND_KEEP_MS=24*3600000;
+const TREND_TABLE_SQL='CREATE TABLE IF NOT EXISTS trending_cache (cache_key TEXT PRIMARY KEY, payload TEXT NOT NULL, saved_at INTEGER NOT NULL)';
+let TREND_TABLE_READY=false;
+const TREND_LAST=new Map();
+function trendLastMemSet(key,snap){ const cur=TREND_LAST.get(key); if(!cur || cur.at<=snap.at) TREND_LAST.set(key,snap); }
+function trendSnapOk(s){ return s && Array.isArray(s.tokens) && s.tokens.length>0 && typeof s.at==='number' && Date.now()-s.at<TREND_KEEP_MS; }
+async function trendLastLoad(env,key){
+  const cands=[];
+  const m=TREND_LAST.get(key); if(trendSnapOk(m)) cands.push(m);
+  const d=await cacheGet('trend-last:'+key); if(trendSnapOk(d)) cands.push(d);
+  if(env&&env.DB){
+    try{
+      if(!TREND_TABLE_READY){ await env.DB.prepare(TREND_TABLE_SQL).run(); TREND_TABLE_READY=true; }
+      const r=await env.DB.prepare('SELECT payload,saved_at FROM trending_cache WHERE cache_key=?').bind(key).first();
+      if(r){ const s={at:Number(r.saved_at),tokens:JSON.parse(r.payload)}; if(trendSnapOk(s)) cands.push(s); }
+    }catch{}
+  }
+  if(!cands.length) return null;
+  cands.sort((a,b)=>b.at-a.at);
+  trendLastMemSet(key,cands[0]);
+  return cands[0];
+}
+async function trendLastSave(env,key,snap){
+  trendLastMemSet(key,snap);
+  try{ await caches.default.put(cacheRequest('trend-last:'+key), new Response(JSON.stringify(snap),{headers:{'content-type':'application/json','cache-control':'public, max-age='+Math.floor(TREND_KEEP_MS/1000)}})); }catch{}
+  if(env&&env.DB){
+    try{
+      if(!TREND_TABLE_READY){ await env.DB.prepare(TREND_TABLE_SQL).run(); TREND_TABLE_READY=true; }
+      await env.DB.prepare('INSERT INTO trending_cache(cache_key,payload,saved_at) VALUES(?,?,?) ON CONFLICT(cache_key) DO UPDATE SET payload=excluded.payload,saved_at=excluded.saved_at WHERE excluded.saved_at>=trending_cache.saved_at')
+        .bind(key,JSON.stringify(snap.tokens),snap.at).run();
+    }catch{}
+  }
+}
+function trendStaleResult(snap,cap,withScores){
+  let list=snap.tokens;
+  if(withScores && !list.some(t=>typeof t.riskScore==='number')){ const alt=TREND_LAST.get('trending:'+cap+':1'); if(trendSnapOk(alt)) list=alt.tokens; }
+  return {tokens:list.slice(0,cap).map(t=>({...t})),stale:true,cachedAt:new Date(snap.at).toISOString(),ageSeconds:Math.max(0,Math.round((Date.now()-snap.at)/1000))};
+}
+async function trendExtraFallbacks(tokens,seen){
+  // DexScreener latest boosts (different list from top boosts)
+  if(!tokens.length && !providerDown('dex')){
+    const d=await getJSON('https://api.dexscreener.com/token-boosts/latest/v1',120);
+    for(const t of normalizePairs(d)){ if(tokens.length>=20)break; if(t) pushTrendToken(tokens,seen,t.chainId,t.tokenAddress,t); }
+  }
+  // Jupiter top trending (independent of DexScreener / GeckoTerminal)
+  if(!tokens.length){
+    const j=await getJSON('https://lite-api.jup.ag/tokens/v2/toptrending/1h?limit=20',120);
+    for(const t of (Array.isArray(j)?j:[])){
+      if(!t?.id) continue;
+      pushTrendToken(tokens,seen,'solana',t.id,{symbol:t.symbol||null});
+      if(t.usdPrice!=null) rememberJupiter('solana:'+t.id.toLowerCase(),t,TREND_MARKET);
+    }
+  }
+  // GeckoTerminal Solana trending pools
+  if(!tokens.length && !providerDown('gecko')){
+    const d=await getJSON('https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?include=base_token',120);
+    for(const pool of (d?.data||[])){
+      const id=pool?.relationships?.base_token?.data?.id||'';
+      if(!id.startsWith('solana_')) continue;
+      const address=id.slice(7);
+      const name=pool?.attributes?.name||'';
+      pushTrendToken(tokens,seen,'solana',address,{symbol:name.includes(' / ')?name.split(' / ')[0]:null,url:null,description:name});
+      if(tokens.length>=20) break;
+    }
+  }
+}
+const TREND_INFLIGHT=new Map();
+async function trendingTokens(limit=8,withScores=true,env=null){
   const cap=Math.max(1,Math.min(12,limit||8));
   const cacheKey='trending:'+cap+':'+(withScores?'1':'0');
-  const mem=memGet(cacheKey,180000); if(mem) return mem;
-  const disk=await cacheGet(cacheKey); if(disk){ memSet(cacheKey,disk); return disk; }
+  const mem=memGet(cacheKey,TREND_FRESH_MS); if(Array.isArray(mem)&&mem.length) return {tokens:mem,stale:false};
+  const disk=await cacheGet(cacheKey); if(Array.isArray(disk)&&disk.length){ memSet(cacheKey,disk); return {tokens:disk,stale:false}; }
+  if(TREND_INFLIGHT.has(cacheKey)) return TREND_INFLIGHT.get(cacheKey);
+  const p=trendingRefresh(cap,withScores,env,cacheKey).finally(()=>TREND_INFLIGHT.delete(cacheKey));
+  TREND_INFLIGHT.set(cacheKey,p);
+  return p;
+}
+async function trendingRefresh(cap,withScores,env,cacheKey){
   const seen=new Set(),tokens=[];
   const add=d=>{for(const t of normalizePairs(d)){if(tokens.length>=20)break;if(t)pushTrendToken(tokens,seen,t.chainId,t.tokenAddress,t);}};
-  add(await getJSON('https://api.dexscreener.com/token-boosts/top/v1',120));
-  if(tokens.length<cap && !providerDown('dex')) add(await getJSON('https://api.dexscreener.com/token-profiles/latest/v1',120));
-  if(!tokens.length) await geckoTrendingFallback(tokens,seen);
-  const top=tokens.slice(0,cap);
-  await fillTrendSymbols(top);
-  if(withScores) await mapPool(top,6,async t=>{try{const r=await check(t.chain,t.address,true);
-    t.riskScore=r.riskScore;t.grade=r.grade;t.action=r.action;t.verdict=r.verdict;t.topRedFlags=r.redFlags.slice(0,2);
-    if(!t.symbol)t.symbol=r.token.symbol||null;}catch{}});
-  if(top.length){memSet(cacheKey,top);await cachePut(cacheKey,top,180);return top;}
-  const stale=memGet(cacheKey,600000);
-  return stale||top;
+  try{
+    add(await getJSON('https://api.dexscreener.com/token-boosts/top/v1',120));
+    if(tokens.length<cap && !providerDown('dex')) add(await getJSON('https://api.dexscreener.com/token-profiles/latest/v1',120));
+    if(!tokens.length) await geckoTrendingFallback(tokens,seen);
+    if(!tokens.length) await trendExtraFallbacks(tokens,seen);
+    const top=tokens.slice(0,cap);
+    if(top.length){
+      await fillTrendSymbols(top);
+      if(withScores) await mapPool(top,6,async t=>{try{const r=await check(t.chain,t.address,true);
+        t.riskScore=r.riskScore;t.grade=r.grade;t.action=r.action;t.verdict=r.verdict;t.topRedFlags=r.redFlags.slice(0,2);
+        if(!t.symbol)t.symbol=r.token.symbol||null;}catch{}});
+      // If scoring upstreams all failed, prefer the last good scored snapshot over an unscored list.
+      if(withScores && !top.some(t=>typeof t.riskScore==='number')){
+        const last=await trendLastLoad(env,cacheKey);
+        if(last && last.tokens.some(t=>typeof t.riskScore==='number')) return trendStaleResult(last,cap,withScores);
+      }
+      const at=Date.now();
+      memSet(cacheKey,top); await cachePut(cacheKey,top,180);
+      await trendLastSave(env,cacheKey,{at,tokens:top});
+      if(cap===12) await trendLastSave(env,'trending:any:'+(withScores?'1':'0'),{at,tokens:top});
+      return {tokens:top,stale:false,cachedAt:new Date(at).toISOString(),ageSeconds:0};
+    }
+  }catch{}
+  // All upstreams failed or returned nothing: never return an empty list if we have a last good snapshot.
+  let last=await trendLastLoad(env,cacheKey);
+  if(!last) last=await trendLastLoad(env,'trending:any:'+(withScores?'1':'0'));
+  if(!last && withScores) last=await trendLastLoad(env,'trending:any:0');
+  if(!last){
+    for(const k of ['trending:12:1','trending:8:1','trending:12:0','trending:8:0']){ const c=TREND_LAST.get(k); if(trendSnapOk(c)){ last=c; break; } }
+  }
+  if(last) return trendStaleResult(last,cap,withScores);
+  return {tokens:[],stale:false,upstreamFailed:true};
 }
 async function mcp(request,env,ctx){
   if(request.method==='GET') return json({name:'rug-guard',version:VERSION,description:TOOL_DESC,transport:'streamable-http',tools:MCP_TOOLS.map(t=>t.name),homepage:'https://rug-guard.wyu84960.workers.dev'});
@@ -846,8 +949,9 @@ async function mcp(request,env,ctx){
   if(msg.method==='tools/call'){
     const a=msg.params?.arguments||{};
     if(msg.params?.name==='get_trending_tokens'){
-      const tokens=await trendingTokens(Number(a.limit)||8,true);
-      const out={count:tokens.length,tokens,note:'Hot/promoted tokens with risk scores. Not investment advice.',version:VERSION};
+      const tr=await trendingTokens(Number(a.limit)||8,true,env);
+      const tokens=tr.tokens;
+      const out={count:tokens.length,tokens,stale:!!tr.stale,...(tr.cachedAt?{cachedAt:tr.cachedAt,ageSeconds:tr.ageSeconds}:{}),note:'Hot/promoted tokens with risk scores. Not investment advice.',version:VERSION};
       return reply({content:[{type:'text',text:JSON.stringify(out,null,2)}],structuredContent:out,isError:false});
     }
     if(msg.params?.name==='get_risky_today'){
@@ -906,13 +1010,23 @@ async function mcp(request,env,ctx){
       const out={...full,payment:{settled:true,tool:'full_token_report',transaction:settled.receipt.transaction||null,payer:settled.receipt.payer||null,amount:'0.02 USDC'}};
       return reply({content:[{type:'text',text:JSON.stringify(out,null,2)}],structuredContent:out,isError:false,_meta:{'x402/payment-response':settled.receipt}});
     }
+    if(msg.params?.name==='full_token_report_batch'){
+      const meta=msg.params?._meta||{};
+      const rawPayment=meta['x402/payment']??meta['x402/payment-signature']??request.headers.get('PAYMENT-SIGNATURE')??request.headers.get('X-PAYMENT');
+      const r=await handlePaidBatch({chain:a.chain,addresses:a.addresses,retry_token:a.retry_token}, rawPayment===undefined?null:rawPayment, BATCH_MCP_RESOURCE_URL, 'mcp', env, ctx);
+      if(r.status===402) return reply({content:[{type:'text',text:JSON.stringify(r.body)}],structuredContent:r.body,isError:true,_meta:{'x402/error':r.body}});
+      if(r.status!==200) return reply({content:[{type:'text',text:JSON.stringify(r.body)}],structuredContent:r.body,isError:true});
+      if(r.receipt) STATS.paidMcpReports++;
+      const out={...r.body,payment:{...(r.body.payment||{}),tool:'full_token_report_batch'}};
+      return reply({content:[{type:'text',text:JSON.stringify(out,null,2)}],structuredContent:out,isError:false,...(r.receipt?{_meta:{'x402/payment-response':r.receipt}}:{})});
+    }
     return json({jsonrpc:'2.0',id:msg.id,error:{code:-32602,message:'Unknown tool'}});
   }
   return json({jsonrpc:'2.0',id:msg.id??null,error:{code:-32601,message:'Method not found'}});
 }
 const SERVER_CARD={name:'io.github.wyu84960-cpu/rug-guard',title:'Rug Guard',version:VERSION,description:TOOL_DESC,websiteUrl:'https://rug-guard.wyu84960.workers.dev',homepage:'https://rug-guard.wyu84960.workers.dev',transport:{type:'streamable-http',url:'https://rug-guard.wyu84960.workers.dev/mcp'},remotes:[{type:'streamable-http',url:'https://rug-guard.wyu84960.workers.dev/mcp'}],capabilities:{tools:{listChanged:false}},tools:MCP_TOOLS};
 const REGISTRY_JSON={$schema:'https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json',name:'io.github.wyu84960-cpu/rug-guard',title:'Rug Guard',description:'Free rug-pull & honeypot checker: Solana + 12 EVM chains. Full report $0.02 via x402.',version:VERSION,websiteUrl:'https://rug-guard.wyu84960.workers.dev',remotes:[{type:'streamable-http',url:'https://rug-guard.wyu84960.workers.dev/mcp'}]};
-const AGENT_JSON={"version": "1.3", "origin": "rug-guard.wyu84960.workers.dev", "display_name": "Rug Guard", "description": "Free simple pre-trade rug-pull and honeypot check (score, grade A-F, action, top 2 red flags) for Solana memecoins and 12 EVM chains, plus a paid full report with all red flags, top-10/LP holders, mint/freeze authority and honeypot simulation. No API key, no signup. Not investment advice.", "payout_address": "0xc9ea807921de6639e5551055577f59b45e286ee8", "payments": {"x402": {"networks": [{"network": "base", "asset": "USDC", "contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"}]}}, "intents": [{"name": "full_token_report", "description": "Full rug-pull/honeypot report: all red flags, top-10/LP holders, creator, mint/freeze authority, honeypot simulation. Solana + 12 EVM chains.", "method": "GET", "endpoint": "/api/check/full", "parameters": {"chain": {"type": "string", "description": "Blockchain of the token.", "enum": ["solana", "ethereum", "bsc", "base", "arbitrum", "polygon", "optimism", "avalanche", "zksync", "linea", "scroll", "mantle", "blast"]}, "address": {"type": "string", "required": true, "description": "Token contract / mint address."}}, "price": {"amount": 0.02, "currency": "USDC", "model": "per_call", "network": "base"}}, {"name": "check_token_risk", "description": "Free simple pre-trade rug-pull/honeypot check: score, grade A-F, action, top 2 red flags.", "method": "GET", "endpoint": "/api/check", "parameters": {"chain": {"type": "string", "description": "Blockchain of the token.", "enum": ["solana", "ethereum", "bsc", "base", "arbitrum", "polygon", "optimism", "avalanche", "zksync", "linea", "scroll", "mantle", "blast"]}, "address": {"type": "string", "required": true, "description": "Token contract / mint address."}}, "price": {"amount": 0, "currency": "USDC", "model": "per_call", "network": "base"}}]};
+const AGENT_JSON={"version": "1.3", "origin": "rug-guard.wyu84960.workers.dev", "display_name": "Rug Guard", "description": "Free simple pre-trade rug-pull and honeypot check (score, grade A-F, action, top 2 red flags) for Solana memecoins and 12 EVM chains, plus a paid full report with all red flags, top-10/LP holders, mint/freeze authority and honeypot simulation. No API key, no signup. Not investment advice.", "payout_address": "0xc9ea807921de6639e5551055577f59b45e286ee8", "payments": {"x402": {"networks": [{"network": "base", "asset": "USDC", "contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"}]}}, "intents": [{"name": "full_token_report", "description": "Full rug-pull/honeypot report: all red flags, top-10/LP holders, creator, mint/freeze authority, honeypot simulation. Solana + 12 EVM chains.", "method": "GET", "endpoint": "/api/check/full", "parameters": {"chain": {"type": "string", "description": "Blockchain of the token.", "enum": ["solana", "ethereum", "bsc", "base", "arbitrum", "polygon", "optimism", "avalanche", "zksync", "linea", "scroll", "mantle", "blast"]}, "address": {"type": "string", "required": true, "description": "Token contract / mint address."}}, "price": {"amount": 0.02, "currency": "USDC", "model": "per_call", "network": "base"}}, {"name": "full_token_report_batch", "description": "Paid batch full reports for up to 10 token addresses on one chain. Price is 0.015 USDC per valid address; invalid addresses are rejected before payment. Failed items can be re-run once for free with the returned retry_token.", "method": "POST", "endpoint": "/api/check/batch/full", "parameters": {"chain": {"type": "string", "description": "Blockchain of the tokens.", "enum": ["solana", "ethereum", "bsc", "base", "arbitrum", "polygon", "optimism", "avalanche", "zksync", "linea", "scroll", "mantle", "blast"]}, "addresses": {"type": "array", "required": true, "description": "1-10 token contract / mint addresses."}}, "price": {"amount": 0.015, "currency": "USDC", "model": "per_call", "network": "base"}}, {"name": "check_token_risk", "description": "Free simple pre-trade rug-pull/honeypot check: score, grade A-F, action, top 2 red flags.", "method": "GET", "endpoint": "/api/check", "parameters": {"chain": {"type": "string", "description": "Blockchain of the token.", "enum": ["solana", "ethereum", "bsc", "base", "arbitrum", "polygon", "optimism", "avalanche", "zksync", "linea", "scroll", "mantle", "blast"]}, "address": {"type": "string", "required": true, "description": "Token contract / mint address."}}, "price": {"amount": 0, "currency": "USDC", "model": "per_call", "network": "base"}}]};
 const AGENT_CARD={name:'Rug Guard',description:TOOL_DESC,url:'https://rug-guard.wyu84960.workers.dev/mcp',version:VERSION,
  provider:{organization:'Rug Guard',url:'https://rug-guard.wyu84960.workers.dev'},
  documentationUrl:'https://rug-guard.wyu84960.workers.dev/llms.txt',iconUrl:'https://rug-guard.wyu84960.workers.dev/favicon.svg',
@@ -930,12 +1044,13 @@ const AI_CATALOG={specVersion:'1.0',host:{identifier:'https://rug-guard.wyu84960
  x402:'https://rug-guard.wyu84960.workers.dev/.well-known/x402.json',price:'free simple check; full report 0.02 USDC via x402',
  tags:['rug check','honeypot checker','token safety','mcp','x402']}]};
 const LLMS='# Rug Guard — Free Rug-Pull & Honeypot Checker\n> 买币前先查它会不会跑路。Free pre-trade token safety check for AI agents and humans. Solana memecoins (pump.fun) + Ethereum/BSC/Base/Arbitrum/Polygon/Optimism/Avalanche/zkSync/Linea/Scroll/Mantle/Blast. No API key, no signup.\n\n## MCP (streamable HTTP, free simple check + paid full report)\n- Endpoint: https://rug-guard.wyu84960.workers.dev/mcp\n- Tool: check_token_risk(chain, address) -> 0-100 risk score, verdict, red flags, breakdown, liquidity\n- Tool: check_token_risk_batch(chain, addresses[<=10]) -> batch screening\n- Tool: get_trending_tokens(limit) -> trending tokens with risk scores (free)\n- Tool: compare_tokens(chain, addresses) -> safest-first ranking (free)\n- Tool: full_token_report(chain, address) -> PAID full report, Price: $0.02/call (0.02 USDC via x402; unpaid returns PaymentRequired isError, retry with params._meta[\"x402/payment\"])\n- Official MCP registry: io.github.wyu84960-cpu/rug-guard\n- Chains: solana | ethereum | bsc | base | arbitrum | polygon | optimism | avalanche | zksync | linea | scroll | mantle | blast\n\n## REST API\n- GET https://rug-guard.wyu84960.workers.dev/api/check?chain=solana&address=<mint>  (free simple report)\n- GET https://rug-guard.wyu84960.workers.dev/api/check/batch?chain=solana&addresses=a,b,c  (free, <=10)\n- GET https://rug-guard.wyu84960.workers.dev/api/check/full?chain=solana&address=<mint>  (full report, 0.02 USDC via x402, Base preferred or Solana)\n- GET https://rug-guard.wyu84960.workers.dev/openapi.json\n- GET https://rug-guard.wyu84960.workers.dev/api/health\n\nChecks: honeypot, mint/freeze authority, LP locked %, top-holder concentration, hidden owner, buy/sell tax, liquidity, pair age, FDV/liquidity.\nData: RugCheck + DexScreener + GoPlus + Honeypot.is. Not investment advice.\nTrending hot tokens: GET /api/trending\nBadge embed: GET /badge.svg?chain=solana&address=<mint>\nx402 manifest: /.well-known/x402\nTrending with scores: GET /api/trending (MCP tool get_trending_tokens)\nCompare safest-first: GET /api/compare?chain=solana&addresses=a,b (MCP tool compare_tokens)\nGrade A-F + action avoid/caution/ok_with_caution in every report. 13 chains supported.\n';
-const OPENAPI={openapi:'3.1.0','x-discovery':{ownershipProofs:['0xc9ea807921de6639e5551055577f59b45e286ee8','9FC68AGqR7JrH3XQ31utnMHwzdjxJZryHWbfQV9YJJFc'],serviceName:'Rug Guard',paidResources:['https://rug-guard.wyu84960.workers.dev/api/check/full'],mcp:'https://rug-guard.wyu84960.workers.dev/mcp'},info:{title:'Rug Guard API',version:VERSION,description:'Free rug-pull & honeypot checker for Solana memecoins + EVM. Simple check free; full report 0.02 USDC via x402. Integration docs (Python/TypeScript x402 examples): https://rug-guard.wyu84960.workers.dev/docs . Daily risk signals: GET /api/risky-today (free).',contact:{name:'Rug Guard',url:'https://rug-guard.wyu84960.workers.dev'},'x-guidance':'Free simple check: GET /api/check?chain=solana&address=<mint>. Paid full report: GET /api/check/full?chain=solana&address=<mint> costs 0.02 USDC via x402 (Base preferred, Solana second); unpaid returns 402 with PAYMENT-REQUIRED header. MCP endpoint: POST /mcp (free tools + paid full_token_report).'},
+const OPENAPI={openapi:'3.1.0','x-discovery':{ownershipProofs:['0xc9ea807921de6639e5551055577f59b45e286ee8','9FC68AGqR7JrH3XQ31utnMHwzdjxJZryHWbfQV9YJJFc'],serviceName:'Rug Guard',paidResources:['https://rug-guard.wyu84960.workers.dev/api/check/full','https://rug-guard.wyu84960.workers.dev/api/check/batch/full'],mcp:'https://rug-guard.wyu84960.workers.dev/mcp'},info:{title:'Rug Guard API',version:VERSION,description:'Free rug-pull & honeypot checker for Solana memecoins + EVM. Simple check free; full report 0.02 USDC via x402. Integration docs (Python/TypeScript x402 examples): https://rug-guard.wyu84960.workers.dev/docs . Daily risk signals: GET /api/risky-today (free).',contact:{name:'Rug Guard',url:'https://rug-guard.wyu84960.workers.dev'},'x-guidance':'Free simple check: GET /api/check?chain=solana&address=<mint>. Paid full report: GET /api/check/full?chain=solana&address=<mint> costs 0.02 USDC via x402 (Base preferred, Solana second); unpaid returns 402 with PAYMENT-REQUIRED header. MCP endpoint: POST /mcp (free tools + paid full_token_report).'},
  servers:[{url:'https://rug-guard.wyu84960.workers.dev'}],
  paths:{
   '/api/check':{get:{summary:'Free simple token risk check',parameters:[{name:'chain',in:'query',schema:{type:'string',enum:['solana','ethereum','bsc','base','arbitrum','polygon','optimism','avalanche','zksync','linea','scroll','mantle','blast']},description:'Chain'},{name:'address',in:'query',required:true,schema:{type:'string'},description:'Token contract / mint address'}],responses:{'200':{description:'Risk score, verdict, top red flags, breakdown'}}}},
   '/api/check/batch':{get:{summary:'Free batch check (<=10)',parameters:[{name:'chain',in:'query',schema:{type:'string'}},{name:'addresses',in:'query',required:true,schema:{type:'string'},description:'Comma-separated addresses'}],responses:{'200':{description:'Per-token simple reports'}}}},
   '/api/check/full':{get:{summary:'Full report (0.02 USDC via x402)','x-payment-info':{price:{mode:'fixed',currency:'USD',amount:'0.020000'},protocols:[{x402:{}}]},parameters:[{name:'chain',in:'query',schema:{type:'string'}},{name:'address',in:'query',required:true,schema:{type:'string'}}],responses:{'200':{description:'Full report'},'402':{description:'x402 payment required (USDC on Base or Solana)'}}}},
+  '/api/check/batch/full':{post:{summary:'Paid batch full reports (<=10 addresses, 0.015 USDC per valid address via x402)','x-payment-info':{price:{mode:'dynamic',currency:'USD',min:'0.015000',max:'0.150000'},protocols:[{x402:{}}]},requestBody:{required:true,content:{'application/json':{schema:{type:'object',required:['addresses'],properties:{chain:{type:'string'},addresses:{type:'array',items:{type:'string'},maxItems:10},retry_token:{type:'string',description:'Optional: re-run failed items from a previous paid batch for free (one use, 10 minutes)'}}}}}},responses:{'200':{description:'Per-address full reports with status ok / upstream_failed / timeout; retry_token when some items failed'},'400':{description:'Invalid addresses, unsupported chain or more than 10 addresses (rejected before payment, nothing charged)'},'402':{description:'x402 payment required; amount = 15000 x valid address count (USDC on Base or Solana)'},'403':{description:'retry_token invalid, expired, or for other addresses'},'409':{description:'retry_token already used'}}}},
   '/api/risky-today':{get:{summary:'Daily cached trending tokens with detected risk signals (free)',responses:{'200':{description:'Risk score, grade, top 2 risk signals per token; scanned once per day'}}}},
   '/docs':{get:{summary:'Integration docs: check a token before your agent buys it (Python/TypeScript x402 examples)',responses:{'200':{description:'HTML documentation'}}}},
   '/api/trending':{get:{summary:'Trending tokens with risk scores (free)',responses:{'200':{description:'Hot tokens + riskScore/grade/action'}}}},
@@ -960,15 +1075,15 @@ async function getFeePayer(){
 }
 const b64enc=(o)=>btoa(unescape(encodeURIComponent(JSON.stringify(o))));
 const b64dec=(s)=>{ const t=String(s||'').trim().replace(/-/g,'+').replace(/_/g,'/'); const pad=t+'==='.slice((t.length+3)%4); return JSON.parse(atob(pad)); };
-async function paymentRequirements(){
+async function paymentRequirements(amountAtomic=PRICE_ATOMIC){
   const feePayer=await getFeePayer();
   return [
-    {scheme:'exact',network:'eip155:8453',amount:PRICE_ATOMIC,asset:USDC_BASE,payTo:PAY_TO_EVM,maxTimeoutSeconds:120,extra:{name:'USD Coin',version:'2'}},
-    {scheme:'exact',network:'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',amount:PRICE_ATOMIC,asset:USDC_MINT,payTo:PAY_TO,maxTimeoutSeconds:120,extra:{feePayer}}
+    {scheme:'exact',network:'eip155:8453',amount:amountAtomic,asset:USDC_BASE,payTo:PAY_TO_EVM,maxTimeoutSeconds:120,extra:{name:'USD Coin',version:'2'}},
+    {scheme:'exact',network:'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',amount:amountAtomic,asset:USDC_MINT,payTo:PAY_TO,maxTimeoutSeconds:120,extra:{feePayer}}
   ];
 }
-async function paymentRequiredBody(resourceUrl,error,kind){
-  const req=await paymentRequirements();
+async function paymentRequiredBody(resourceUrl,error,kind,amountAtomic=PRICE_ATOMIC){
+  const req=await paymentRequirements(amountAtomic);
   const bazaar=kind==='mcp'
     ?{info:{input:{type:'mcp',toolName:'full_token_report',description:'Full token rug-pull/honeypot report: all red flags, holder concentration, LP lock %, mint/freeze authority, honeypot simulation. 0.02 USDC.',transport:'streamable-http',
       inputSchema:{type:'object',properties:{chain:{type:'string',enum:['solana','ethereum','bsc','base','arbitrum','polygon','optimism','avalanche','zksync','linea','scroll','mantle','blast']},address:{type:'string'}},required:['address']},
@@ -998,14 +1113,14 @@ async function facilitatorCall(path,payload,requirements,version){
     return {status:r.status,data:d};
   }catch(e){ return {status:0,data:null,error:String(e&&e.message||e)}; }
 }
-async function verifyPayment(payload,resourceUrl){
+async function verifyPayment(payload,resourceUrl,amountAtomic=PRICE_ATOMIC){
   let version=payload&&payload.x402Version?payload.x402Version:2;
-  const reqs=await paymentRequirements();
+  const reqs=await paymentRequirements(amountAtomic);
   const wantNet=payload?.accepted?.network||payload?.network||'';
   const picked=reqs.find(r=>r.network===wantNet)||reqs[0];
   const requirements=version===1?(wantNet==='base'||wantNet==='eip155:8453'
-    ?{scheme:'exact',network:'base',maxAmountRequired:PRICE_ATOMIC,resource:resourceUrl,description:'Rug Guard full token risk report',mimeType:'application/json',payTo:PAY_TO_EVM,maxTimeoutSeconds:120,asset:USDC_BASE,extra:{name:'USD Coin',version:'2'}}
-    :{scheme:'exact',network:'solana',maxAmountRequired:PRICE_ATOMIC,resource:resourceUrl,description:'Rug Guard full token risk report',mimeType:'application/json',payTo:PAY_TO,maxTimeoutSeconds:120,asset:USDC_MINT,extra:{feePayer:reqs[1].extra.feePayer}})
+    ?{scheme:'exact',network:'base',maxAmountRequired:amountAtomic,resource:resourceUrl,description:'Rug Guard full token risk report',mimeType:'application/json',payTo:PAY_TO_EVM,maxTimeoutSeconds:120,asset:USDC_BASE,extra:{name:'USD Coin',version:'2'}}
+    :{scheme:'exact',network:'solana',maxAmountRequired:amountAtomic,resource:resourceUrl,description:'Rug Guard full token risk report',mimeType:'application/json',payTo:PAY_TO,maxTimeoutSeconds:120,asset:USDC_MINT,extra:{feePayer:reqs[1].extra.feePayer}})
     :picked;
   const verify=await facilitatorCall('/verify',payload,requirements,version);
   if(!verify.data?.isValid) return {ok:false,error:String(verify.data?.invalidReason||verify.status)};
@@ -1124,6 +1239,196 @@ console.log("price options:", required.accepts.map(a =&gt; [a.network, a.amount,
 <p>Not investment advice. OpenAPI: <a href="/openapi.json">/openapi.json</a> · Health: <a href="/api/health">/api/health</a></p>
 </body></html>
 `;
+// ---- paid batch full reports: POST /api/check/batch/full + MCP tool full_token_report_batch ----
+// Price: BATCH_PRICE_PER_ADDRESS_ATOMIC x number of valid addresses. Same x402 flow, networks and payout addresses as /api/check/full.
+const BATCH_PRICE_PER_ADDRESS_ATOMIC = 15000;
+const BATCH_MAX_ADDRESSES = 10;
+const BATCH_PARALLEL = 5;
+const BATCH_ITEM_TIMEOUT_MS = 8000;
+const RETRY_TTL_MS = 10*60*1000;
+// D1 binding that stores used retry tokens. Change this only if the binding is named differently.
+const RETRY_D1_BINDING = 'DB';
+const RETRY_TABLE_SQL = 'CREATE TABLE IF NOT EXISTS batch_retry_used (token_id TEXT PRIMARY KEY, used_at TEXT NOT NULL, expires_at INTEGER NOT NULL)';
+const BATCH_RESOURCE_URL = 'https://rug-guard.wyu84960.workers.dev/api/check/batch/full';
+const BATCH_MCP_RESOURCE_URL = 'https://rug-guard.wyu84960.workers.dev/mcp';
+const batchUsdc = (atomic) => (Number(atomic)/1e6).toFixed(3).replace(/0$/,'');
+const normBatchAddr = (chainId, a) => chainId==='solana' ? a : a.toLowerCase();
+
+// Free validation before any 402. Any invalid address or unsupported chain rejects the whole request (no charge).
+function validateBatchInput(body){
+  if(!body || typeof body!=='object' || Array.isArray(body)) return {ok:false,status:400,error:'Body must be a JSON object: {"chain":"solana","addresses":[...] }'};
+  const chainRaw=body.chain==null||body.chain===''?'solana':String(body.chain).trim();
+  const chainId=CHAIN_ALIAS[chainRaw.toLowerCase()];
+  if(!chainId) return {ok:false,status:400,error:'Unsupported chain: '+chainRaw,supported:Object.values(CHAIN_NAME)};
+  if(!Array.isArray(body.addresses)) return {ok:false,status:400,error:'addresses must be an array of token addresses'};
+  if(!body.addresses.length) return {ok:false,status:400,error:'addresses is empty'};
+  if(body.addresses.length>BATCH_MAX_ADDRESSES) return {ok:false,status:400,error:'Too many addresses: max '+BATCH_MAX_ADDRESSES+' per batch',received:body.addresses.length};
+  const invalid=[]; const addresses=[]; const seen=new Set(); const duplicates=[];
+  body.addresses.forEach((raw,index)=>{
+    const a=typeof raw==='string'?raw.trim():'';
+    if(!a || !validAddr(chainId,a)){ invalid.push({index,address:raw,reason:'invalid address format for '+CHAIN_NAME[chainId]}); return; }
+    const n=normBatchAddr(chainId,a);
+    if(seen.has(n)){ duplicates.push(a); return; }
+    seen.add(n); addresses.push(n);
+  });
+  if(invalid.length) return {ok:false,status:400,error:'Invalid addresses rejected before payment; nothing was charged. Fix or remove them and retry.',chain:CHAIN_NAME[chainId],invalid};
+  return {ok:true,chainId,chain:CHAIN_NAME[chainId],addresses,duplicates};
+}
+function batchQuote(v){
+  const total=BATCH_PRICE_PER_ADDRESS_ATOMIC*v.addresses.length;
+  return {totalAtomic:total,totalUsdc:batchUsdc(total)};
+}
+async function batchPaymentRequiredBody(resourceUrl,error,kind,v){
+  const q=batchQuote(v);
+  const body=await paymentRequiredBody(resourceUrl,error,kind,String(q.totalAtomic));
+  const desc='Paid batch full reports: '+v.addresses.length+' token(s) on '+v.chain+', '+batchUsdc(BATCH_PRICE_PER_ADDRESS_ATOMIC)+' USDC per address = '+q.totalUsdc+' USDC total. Each item returns the full report (all red flags, top-10/LP holders, mint/freeze authority, honeypot simulation).';
+  body.resource={...body.resource,url:resourceUrl,description:desc};
+  const input=kind==='mcp'
+    ?{type:'mcp',toolName:'full_token_report_batch',transport:'streamable-http',inputSchema:{type:'object',properties:{chain:{type:'string'},addresses:{type:'array',items:{type:'string'},maxItems:BATCH_MAX_ADDRESSES}},required:['addresses']},example:{chain:v.chain,addresses:v.addresses}}
+    :{type:'http',method:'POST',bodyType:'json',body:{chain:v.chain,addresses:v.addresses}};
+  const schema={$schema:'https://json-schema.org/draft/2020-12/schema',type:'object',required:['input'],properties:{input:{type:'object',required:['type'],properties:{type:{type:'string'}}}}};
+  body.extensions={bazaar:{info:{input,output:{type:'json',example:{count:v.addresses.length,results:[{address:v.addresses[0],status:'ok',report:{riskScore:18,grade:'A'}}]}}},schema}};
+  body.batch={chain:v.chain,addresses:v.addresses,validAddressCount:v.addresses.length,pricePerAddressAtomic:String(BATCH_PRICE_PER_ADDRESS_ATOMIC),pricePerAddressUsdc:batchUsdc(BATCH_PRICE_PER_ADDRESS_ATOMIC),totalAtomic:String(q.totalAtomic),totalUsdc:q.totalUsdc,
+    pricing:'total = price per address x number of valid addresses',retry:'If some items fail (upstream_failed or timeout), the response includes retry_token; resend the same request with retry_token and exactly the failed addresses within 10 minutes, no extra payment. One use only.'};
+  body.howToPay={price:q.totalUsdc+' USDC ('+q.totalAtomic+' atomic units) = '+v.addresses.length+' x '+BATCH_PRICE_PER_ADDRESS_ATOMIC,protocol:'x402 v2, scheme exact',
+    http:{step1:'POST the same JSON body again with no payment to receive this 402.',step2:'Pick one option from accepts (Base eip155:8453 preferred, or Solana) and sign an x402 payment for it.',step3:'Repeat the identical POST with header PAYMENT-SIGNATURE (v2) or X-PAYMENT (v1) set to the base64 payment payload. The reports return with PAYMENT-RESPONSE.'},
+    mcp:{step1:'Call tools/call full_token_report_batch with {chain, addresses}. Unpaid, it returns PaymentRequired with isError true.',step2:'Sign an x402 payment for one accepts option.',step3:'Retry the identical tools/call with the signed payment at params._meta["x402/payment"].'},
+    example:{method:'POST',url:resourceUrl,retryHeader:'PAYMENT-SIGNATURE: <base64 x402 payment payload>',amount:String(q.totalAtomic),asset:'USDC'},
+    note:'Payment is settled only after the batch is processed. No API key, no signup.'};
+  return body;
+}
+async function batchRequire402(resourceUrl,error,kind,v,env,ctx){
+  const body=await batchPaymentRequiredBody(resourceUrl,error,kind,v);
+  STATS.paymentRequired++; bump(env,ctx,'payment_required');
+  return {body,response:new Response(JSON.stringify(body),{status:402,headers:{'content-type':'application/json',...CORS_HEADERS,'PAYMENT-REQUIRED':b64enc(body),'X-PAYMENT-REQUIRED':b64enc(body)}})};
+}
+function withItemTimeout(promise, ms){
+  let timer;
+  const timeout=new Promise((_,rej)=>{ timer=setTimeout(()=>{ const e=new Error('timeout'); e.isTimeout=true; rej(e); },ms); });
+  return Promise.race([promise,timeout]).finally(()=>clearTimeout(timer));
+}
+async function runBatchReports(chain, addresses){
+  return mapPool(addresses, BATCH_PARALLEL, async (address)=>{
+    try{
+      const report=await withItemTimeout(check(chain,address), BATCH_ITEM_TIMEOUT_MS);
+      // check() never throws on upstream failure; it returns a report with no sources when every upstream failed.
+      if(!report || !Array.isArray(report.sources) || report.sources.length===0) return {address,status:'upstream_failed',reason:'no upstream data source returned data for this address'};
+      return {address,status:'ok',report};
+    }catch(e){
+      if(e&&e.isTimeout) return {address,status:'timeout',reason:'report did not finish within '+(BATCH_ITEM_TIMEOUT_MS/1000)+' seconds'};
+      return {address,status:'upstream_failed',reason:String(e&&e.message||e).slice(0,200)};
+    }
+  });
+}
+// retry token = base64url(JSON{v,id,chain,addresses,exp}) + "." + base64url(HMAC-SHA256(RETRY_HMAC_KEY, payload))
+// id = payment transaction hash. MAC input covers id, chain, sorted failed addresses and expiry.
+const b64uEnc=(bytes)=>{ let s=''; for(const b of bytes) s+=String.fromCharCode(b); return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); };
+const b64uDec=(s)=>{ const t=String(s).replace(/-/g,'+').replace(/_/g,'/'); const bin=atob(t+'==='.slice((t.length+3)%4)); return Uint8Array.from(bin,c=>c.charCodeAt(0)); };
+async function retryHmacKey(env){
+  const k=env&&env.RETRY_HMAC_KEY;
+  if(!k || typeof k!=='string' || k.length<16) return null;
+  return crypto.subtle.importKey('raw',new TextEncoder().encode(k),{name:'HMAC',hash:'SHA-256'},false,['sign','verify']);
+}
+async function makeRetryToken(env, txId, chain, failed){
+  try{
+    const key=await retryHmacKey(env);
+    if(!key || !txId) return null;
+    const payload={v:1,id:String(txId),chain,addresses:failed.slice().sort(),exp:Date.now()+RETRY_TTL_MS};
+    const body=b64uEnc(new TextEncoder().encode(JSON.stringify(payload)));
+    const sig=new Uint8Array(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(body)));
+    return {token:body+'.'+b64uEnc(sig),expiresAt:new Date(payload.exp).toISOString()};
+  }catch{ return null; }
+}
+async function sha256Hex(s){ const d=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))); return Array.from(d,b=>b.toString(16).padStart(2,'0')).join(''); }
+async function consumeRetryToken(env, token, v){
+  const reject=(status,error)=>({ok:false,status,error});
+  const key=await retryHmacKey(env);
+  if(!key) return reject(503,'Retry unavailable: retry signing key is not configured. No free reports served.');
+  const db=env&&env[RETRY_D1_BINDING];
+  if(!db) return reject(503,'Retry unavailable: retry storage is not configured. No free reports served.');
+  const parts=String(token).split('.');
+  if(parts.length!==2 || !parts[0] || !parts[1]) return reject(403,'Invalid retry_token');
+  let payload, sig;
+  try{ sig=b64uDec(parts[1]); payload=JSON.parse(new TextDecoder().decode(b64uDec(parts[0]))); }catch{ return reject(403,'Invalid retry_token'); }
+  let valid=false;
+  try{ valid=await crypto.subtle.verify('HMAC',key,sig,new TextEncoder().encode(parts[0])); }catch{ valid=false; }
+  if(!valid || !payload || payload.v!==1 || typeof payload.id!=='string' || !Array.isArray(payload.addresses)) return reject(403,'Invalid retry_token signature');
+  if(!(Number(payload.exp)>Date.now())) return reject(403,'retry_token expired');
+  const want=payload.addresses.slice().sort().join(',');
+  const got=v.addresses.slice().sort().join(',');
+  if(payload.chain!==v.chain || want!==got) return reject(403,'retry_token is only valid for the failed addresses and chain of the original paid batch');
+  try{
+    await db.prepare(RETRY_TABLE_SQL).run();
+    await db.prepare('INSERT INTO batch_retry_used(token_id,used_at,expires_at) VALUES(?,?,?)').bind(payload.id,new Date().toISOString(),Number(payload.exp)).run();
+  }catch(e){
+    if(/UNIQUE|constraint/i.test(String(e&&e.message||e))) return reject(409,'retry_token already used');
+    return reject(503,'Retry unavailable: could not record retry use. No free reports served.');
+  }
+  return {ok:true,id:payload.id};
+}
+async function batchOutcome(env, v, results, txId, payment){
+  const failed=results.filter(r=>r.status!=='ok').map(r=>r.address);
+  const out={ok:true,chain:v.chain,count:results.length,okCount:results.length-failed.length,failedCount:failed.length,results,
+    pricePerAddressUsdc:batchUsdc(BATCH_PRICE_PER_ADDRESS_ATOMIC),version:VERSION};
+  if(v.duplicates.length) out.duplicatesIgnored=v.duplicates;
+  if(payment) out.payment=payment;
+  if(failed.length){
+    const t=await makeRetryToken(env, txId, v.chain, failed);
+    if(t){ out.retry_token=t.token; out.retry={addresses:failed,chain:v.chain,expiresAt:t.expiresAt,how:'POST /api/check/batch/full (or MCP full_token_report_batch) with {"chain","addresses":[exactly the failed addresses],"retry_token"}. Free, one use, valid 10 minutes.'}; }
+    else out.retry={available:false,reason:'retry tokens are not configured on this server'};
+  }
+  return out;
+}
+// Shared core for HTTP and MCP. Returns {status, body, headers}.
+async function handlePaidBatch(input, paymentRaw, resourceUrl, kind, env, ctx){
+  const v=validateBatchInput(input);
+  if(!v.ok){ const {ok,...rest}=v; return {status:v.status,body:rest}; }
+  if(input.retry_token!=null && input.retry_token!==''){
+    const c=await consumeRetryToken(env, input.retry_token, v);
+    if(!c.ok) return {status:c.status,body:{error:c.error}};
+    const results=await runBatchReports(v.chain, v.addresses);
+    const out=await batchOutcome(env, v, results, null, null);
+    out.retryOf=c.id; out.payment={settled:false,retry:true,amount:'0 USDC'};
+    return {status:200,body:out};
+  }
+  if(paymentRaw===undefined||paymentRaw===null||paymentRaw===''){
+    const r=await batchRequire402(resourceUrl,undefined,kind,v,env,ctx);
+    return {status:402,body:r.body,response:r.response};
+  }
+  let payload;
+  try{ payload=typeof paymentRaw==='string'?b64dec(paymentRaw):paymentRaw; }catch{ const r=await batchRequire402(resourceUrl,'Invalid payment encoding: expected PaymentPayload object or base64 at params._meta["x402/payment"]',kind,v,env,ctx); return {status:402,body:r.body,response:r.response}; }
+  const q=batchQuote(v);
+  const verified=await verifyPayment(payload,resourceUrl,String(q.totalAtomic));
+  if(!verified.ok){ const r=await batchRequire402(resourceUrl,'Payment verification failed: '+verified.error,kind,v,env,ctx); return {status:402,body:r.body,response:r.response}; }
+  bump(env,ctx,'verify_ok');
+  const results=await runBatchReports(v.chain, v.addresses);
+  const settled=await settleVerified(payload,verified.requirements,verified.version);
+  if(!settled.ok){ const r=await batchRequire402(resourceUrl,'Payment settlement failed (no reports delivered): '+settled.error,kind,v,env,ctx); return {status:402,body:r.body,response:r.response}; }
+  bump(env,ctx,'settle_ok');
+  STATS.paidReports++;
+  const tx=settled.receipt&&settled.receipt.transaction ? String(settled.receipt.transaction) : 'sha256:'+await sha256Hex(typeof paymentRaw==='string'?paymentRaw:JSON.stringify(paymentRaw));
+  const out=await batchOutcome(env, v, results, tx, {settled:true,transaction:settled.receipt.transaction||null,payer:settled.receipt.payer||null,amount:q.totalUsdc+' USDC',amountAtomic:String(q.totalAtomic)});
+  return {status:200,body:out,receipt:settled.receipt};
+}
+async function httpPaidBatch(request, env, ctx){
+  if(request.method!=='POST') return json({error:'Use POST with JSON body {"chain":"solana","addresses":[...]}'},405);
+  let body; try{ body=await request.json(); }catch{ return json({error:'Invalid JSON body'},400); }
+  const sig=request.headers.get('PAYMENT-SIGNATURE')||request.headers.get('payment-signature');
+  const v1=request.headers.get('X-PAYMENT')||request.headers.get('x-payment');
+  let raw=null;
+  if(sig||v1){
+    try{ raw=b64dec(sig||v1); if(!sig&&!raw.x402Version) raw={...raw,x402Version:1}; }
+    catch{
+      const v=validateBatchInput(body);
+      if(!v.ok){ const {ok,...rest}=v; return json(rest,v.status); }
+      return (await batchRequire402(BATCH_RESOURCE_URL,'Invalid payment header encoding','http',v,env,ctx)).response;
+    }
+  }
+  const r=await handlePaidBatch(body, raw, BATCH_RESOURCE_URL, 'http', env, ctx);
+  if(r.status===402) return r.response;
+  if(r.receipt) return new Response(JSON.stringify(r.body),{status:200,headers:{'content-type':'application/json',...CORS_HEADERS,'PAYMENT-RESPONSE':b64enc(r.receipt),'X-PAYMENT-RESPONSE':b64enc(r.receipt)}});
+  return json(r.body,r.status);
+}
 export default { async fetch(request,env,ctx){
   const u=new URL(request.url);
   if(request.method==='OPTIONS') return new Response(null,{status:204,headers:CORS_HEADERS});
@@ -1155,6 +1460,7 @@ export default { async fetch(request,env,ctx){
       .sort((x,y)=>(x.riskScore??999)-(y.riskScore??999));
     return json({chain,rankedSafestFirst:results,safest:results[0]||null,version:VERSION});
   }
+  if(u.pathname==='/api/check/batch/full') return httpPaidBatch(request,env,ctx);
   if(u.pathname==='/api/check/batch'){
     const chain=(u.searchParams.get('chain')||'solana').trim();
     const list=(u.searchParams.get('addresses')||'').split(',').map(x=>x.trim()).filter(Boolean).slice(0,10);
@@ -1181,8 +1487,9 @@ export default { async fetch(request,env,ctx){
   }
   if(u.pathname==='/api/trending'){
     const limit=Number(u.searchParams.get('limit'))||8;
-    const tokens=await trendingTokens(limit,u.searchParams.get('scores')!=='0');
-    return json({ok:true,source:'DexScreener boosts+profiles + Rug Guard scores (free)',tokens,note:'Hot/promoted tokens with risk scores — scan before buying. Not investment advice.',version:VERSION});
+    const tr=await trendingTokens(limit,u.searchParams.get('scores')!=='0',env);
+    const tokens=tr.tokens;
+    return json({ok:true,source:'DexScreener boosts+profiles + Rug Guard scores (free)',tokens,count:tokens.length,stale:!!tr.stale,...(tr.cachedAt?{cachedAt:tr.cachedAt,ageSeconds:tr.ageSeconds}:{}),...(tr.stale?{staleNote:'Upstream trending sources unavailable; serving last good snapshot.'}:{}),note:'Hot/promoted tokens with risk scores — scan before buying. Not investment advice.',version:VERSION});
   }
   if(u.pathname==='/badge.svg'){
     const addr=(u.searchParams.get('address')||'').trim(),chain=(u.searchParams.get('chain')||'solana').trim();
@@ -1197,6 +1504,10 @@ export default { async fetch(request,env,ctx){
       homepage:'https://rug-guard.wyu84960.workers.dev',mcp:'https://rug-guard.wyu84960.workers.dev/mcp',openapi:'https://rug-guard.wyu84960.workers.dev/openapi.json',
       resources:[{url:'https://rug-guard.wyu84960.workers.dev/api/check/full',method:'GET',description:'Full token risk report',mimeType:'application/json',price:'0.02 USDC',accepts:req,
         input:{queryParams:{chain:'solana|ethereum|bsc|base|arbitrum|polygon|optimism|avalanche|zksync|linea|scroll|mantle|blast',address:'token contract address'}}},
+      {url:'https://rug-guard.wyu84960.workers.dev/api/check/batch/full',method:'POST',description:'Paid batch full reports, up to 10 addresses on one chain. 0.015 USDC per valid address; invalid addresses are rejected before payment.',mimeType:'application/json',price:'0.015 USDC per address',accepts:(await paymentRequirements(String(BATCH_PRICE_PER_ADDRESS_ATOMIC))),
+        input:{bodyType:'json',body:{chain:'solana|ethereum|bsc|base|arbitrum|polygon|optimism|avalanche|zksync|linea|scroll|mantle|blast',addresses:['token contract address (1-10)']}}},
+      {url:'https://rug-guard.wyu84960.workers.dev/mcp',method:'POST',type:'mcp',toolName:'full_token_report_batch',description:'Paid MCP tool: batch full reports, 0.015 USDC per valid address. Unpaid tools/call returns PaymentRequired (isError:true); retry with params._meta["x402/payment"].',mimeType:'application/json',price:'0.015 USDC per address',accepts:(await paymentRequirements(String(BATCH_PRICE_PER_ADDRESS_ATOMIC))),
+        input:{type:'mcp',toolName:'full_token_report_batch',transport:'streamable-http',inputSchema:{type:'object',properties:{chain:{type:'string'},addresses:{type:'array',items:{type:'string'}}},required:['addresses']},example:{chain:'solana',addresses:['DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263']}}},
       {url:'https://rug-guard.wyu84960.workers.dev/mcp',method:'POST',type:'mcp',toolName:'full_token_report',description:'Paid MCP tool: full token risk report. Unpaid tools/call returns PaymentRequired (isError:true); retry with params._meta["x402/payment"].',mimeType:'application/json',price:'0.02 USDC',accepts:req,
         input:{type:'mcp',toolName:'full_token_report',transport:'streamable-http',inputSchema:{type:'object',properties:{chain:{type:'string'},address:{type:'string'}},required:['address']},example:{chain:'solana',address:'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'}}}]});
   }
@@ -1218,4 +1529,5 @@ export default { async fetch(request,env,ctx){
   if(LANDING[u.pathname]) return new Response(HTML.replace(/<title>[^<]*<\/title>/,'<title>'+LANDING[u.pathname]+'</title>'),{headers:{'content-type':'text/html;charset=utf-8','cache-control':'public, max-age=300','x-content-type-options':'nosniff','referrer-policy':'strict-origin-when-cross-origin'}});
   return new Response(HTML,{headers:{'content-type':'text/html;charset=utf-8','cache-control':'public, max-age=300','x-content-type-options':'nosniff','referrer-policy':'strict-origin-when-cross-origin'}});
 }};
+
 
