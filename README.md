@@ -13,6 +13,8 @@ concentration.
 
 No signup and no API key for the free checks.
 
+Current live version: **v2.5.1** (see `/api/health`).
+
 ## Free vs. full report
 
 | | Free simple check | Full report |
@@ -21,6 +23,16 @@ No signup and no API key for the free checks.
 | REST | `GET /api/check?chain=solana&address=<mint>` | `GET /api/check/full?chain=solana&address=<mint>` |
 | MCP tool | `check_token_risk` | `full_token_report` |
 | Returns | Risk score, grade, action, and the top red flags | Full breakdown: every red flag, positives, liquidity / holder / authority detail, and confidence |
+
+### Paid batch full reports
+
+`POST /api/check/batch/full` with JSON `{"chain":"base","addresses":["<a>","<b>"]}`
+returns a full report per address on a single chain, up to 10 addresses, at
+**0.015 USDC per valid address** via x402 (dynamic total, max 0.15 USDC).
+Each item reports `ok`, `upstream_failed`, or `timeout`; if some items fail,
+the response includes a `retry_token` to re-run just the failed items for free
+(one use, valid 10 minutes). The same capability is exposed over MCP as
+`full_token_report_batch`. Unpaid calls return HTTP `402` with the x402 terms.
 
 Unpaid calls to the full report return HTTP `402` with a `PAYMENT-REQUIRED`
 header describing the x402 payment terms. Payment is in USDC, Base preferred,
@@ -47,7 +59,9 @@ Connect any MCP client to `https://rug-guard.wyu84960.workers.dev/mcp`:
 | `check_token_risk_batch` | Free | Screen up to 10 token contracts on one chain in a single call |
 | `get_trending_tokens` | Free | Currently trending tokens, each with a Rug Guard risk score |
 | `compare_tokens` | Free | Compare the safety of multiple tokens side by side |
+| `get_risky_today` | Free | Today's riskiest tokens (risk signals only, refreshed daily) |
 | `full_token_report` | 0.02 USDC (x402) | Complete risk report with the full breakdown |
+| `full_token_report_batch` | 0.015 USDC/address (x402) | Full reports for up to 10 addresses on one chain, with `retry_token` for failed items |
 
 ## REST API
 
@@ -66,6 +80,12 @@ curl "https://rug-guard.wyu84960.workers.dev/api/risky-today"
 
 # Full report — unpaid returns 402 with x402 payment terms
 curl -i "https://rug-guard.wyu84960.workers.dev/api/check/full?chain=solana&address=<mint>"
+
+# Paid batch full reports (0.015 USDC/address, max 10, single chain)
+# Unpaid returns 402; failed items come back with a retry_token
+curl -i -X POST "https://rug-guard.wyu84960.workers.dev/api/check/batch/full" \
+  -H 'content-type: application/json' \
+  -d '{"chain":"base","addresses":["<a>","<b>"]}'
 ```
 
 Machine-readable discovery: `/openapi.json`, `/llms.txt`, `/agent.json`,
@@ -93,8 +113,8 @@ npx wrangler deploy
 ## Disclaimer
 
 Risk scores are heuristics based on public on-chain and market data. They are
-not financial advice and cannot guarantee a token is safe. Always do your own
-research.
+not financial advice and do not constitute investment advice, and cannot
+guarantee a token is safe. Always do your own research.
 
 ## License
 

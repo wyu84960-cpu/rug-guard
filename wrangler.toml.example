@@ -12,3 +12,6 @@ workers_dev = true
 binding = "DB"
 database_name = "rug-guard-stats"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Secret used to sign batch retry tokens. Set your own, never commit it:
+#   npx wrangler secret put RETRY_HMAC_KEY
