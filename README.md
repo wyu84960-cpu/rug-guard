@@ -13,7 +13,7 @@ concentration.
 
 No signup and no API key for the free checks.
 
-Current live version: **v2.5.1** (see `/api/health`).
+Current live version: **v2.6.6** (see `/api/health`).
 
 ## Free vs. full report
 
@@ -33,6 +33,7 @@ Each item reports `ok`, `upstream_failed`, or `timeout`; if some items fail,
 the response includes a `retry_token` to re-run just the failed items for free
 (one use, valid 10 minutes). The same capability is exposed over MCP as
 `full_token_report_batch`. Unpaid calls return HTTP `402` with the x402 terms.
+Cross-chain paid batch: `POST /api/check/batch/full` with `items:[{chain,address}]`, 0.015 USDC per item, max 10.
 
 Unpaid calls to the full report return HTTP `402` with a `PAYMENT-REQUIRED`
 header describing the x402 payment terms. Payment is in USDC, Base preferred,

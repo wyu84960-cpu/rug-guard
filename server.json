@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.wyu84960-cpu/rug-guard",
   "title": "Rug Guard",
-  "description": "Free rug-pull & honeypot checks. Full report 0.02 USDC via x402. Paid batch reports.",
-  "version": "2.5.1",
+  "description": "Free rug-pull & honeypot checks. Full report 0.02 USDC via x402. Paid cross-chain batch reports.",
+  "version": "2.6.6",
   "websiteUrl": "https://rug-guard.wyu84960.workers.dev",
   "remotes": [
     {
