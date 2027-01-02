@@ -3,7 +3,7 @@
   "name": "io.github.wyu84960-cpu/rug-guard",
   "title": "Rug Guard",
   "description": "Free rug-pull & honeypot checks. Full report 0.02 USDC via x402. Paid cross-chain batch reports.",
-  "version": "2.6.6",
+  "version": "2.6.7",
   "websiteUrl": "https://rug-guard.wyu84960.workers.dev",
   "remotes": [
     {
